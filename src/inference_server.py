@@ -234,7 +234,7 @@ class TTSServer:
         if self.compile_model:
             t0 = time.time()
             logging.info("  Compiling transformer with torch.compile (default mode)...")
-            self._velocity_model = torch.compile(self._velocity_model, mode="default", dynamic=True)
+            self._velocity_model = torch.compile(self._velocity_model, backend="eager", dynamic=True)
             logging.info(f"  Compiled: {time.time()-t0:.1f}s (first call triggers actual compilation)")
 
         # INT8 weight replacement (applied after compile so the compiled graph

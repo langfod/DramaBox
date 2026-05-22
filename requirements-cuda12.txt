@@ -1,10 +1,17 @@
 --extra-index-url https://download.pytorch.org/whl/cu129
-torch>=2.8.0,<2.9.0
-torchaudio>=2.8.0,<2.9.0
+# torch>=2.8.0,<2.9.0
+# torchaudio>=2.8.0,<2.9.0
+# torchao>=0.13.0,<0.14.0
+torch==2.9.0
+torchaudio==2.9.0
+torchao>=0.14.1,<0.15.0
 
-torchao>=0.13.0,<0.14.0
-triton-windows>=3.4,<3.5 ; sys_platform == "win32"
-triton @https://github.com/woct0rdho/triton-windows/releases/download/empty/triton-3.4.0-py3-none-any.whl ; sys_platform == "win32"
+#triton @https://github.com/woct0rdho/triton-windows/releases/download/empty/triton-3.4.0-py3-none-any.whl ; sys_platform == "win32"
+#triton-windows>=3.4,<3.5 ; sys_platform == "win32"
+#triton>=3.4,<3.5 ; sys_platform != "win32"
+
+triton @https://github.com/woct0rdho/triton-windows/releases/download/empty/triton-3.5.1-py3-none-any.whl ; sys_platform == "win32"
+triton-windows>=3.5,<3.6 ; sys_platform == "win32"
 triton>=3.5,<3.6 ; sys_platform != "win32"
 
 -r requirements-base.txt
