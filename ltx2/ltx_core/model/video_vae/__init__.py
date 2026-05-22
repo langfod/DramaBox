@@ -1,3 +1,6 @@
+from pkgutil import extend_path as _extend_path
+__path__ = _extend_path(__path__, __name__)
+
 """Video VAE package."""
 
 from ltx_core.model.video_vae.model_configurator import (

@@ -1,3 +1,6 @@
+from pkgutil import extend_path as _extend_path
+__path__ = _extend_path(__path__, __name__)
+
 from ltx_core.quantization.fp8_cast import (
     TRANSFORMER_LINEAR_DOWNCAST_MAP,
     UPCAST_DURING_INFERENCE,

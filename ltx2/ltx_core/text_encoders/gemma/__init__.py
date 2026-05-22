@@ -1,3 +1,6 @@
+from pkgutil import extend_path as _extend_path
+__path__ = _extend_path(__path__, __name__)
+
 """Gemma text encoder components."""
 
 from ltx_core.text_encoders.gemma.embeddings_processor import (

@@ -1,0 +1,42 @@
+# See requirements-cuda.txt for CUDA-compatible versions of torch and torchaudio.
+# pip install -r requirements-cuda.txt or pip install -r requirements-cpu.txt
+#
+
+pydantic
+
+
+#
+transformers
+safetensors
+accelerate
+numpy 
+
+einops
+
+
+huggingface_hub
+hf_xet
+bitsandbytes
+
+
+pydub\pydub-0.0.0-py3-none-any.whl # empty pydub wheel to handle gradio dependency
+pydub-ng
+gradio
+
+
+# Optional Watermarking
+#resemble-perth @ git+https://github.com/resemble-ai/Perth.git@master
+
+# for reference audio caching
+xxhash
+
+#audio libraries
+#miniaudio # mp3 support without having to deal with ffmpeg
+#soundfile
+av
+
+# for Lora
+#peft
+
+# for training:
+#PyYAML

@@ -1,3 +1,6 @@
+from pkgutil import extend_path as _extend_path
+__path__ = _extend_path(__path__, __name__)
+
 """Loader utilities for model weights, LoRAs, and safetensor operations."""
 
 from ltx_core.loader.fuse_loras import apply_loras

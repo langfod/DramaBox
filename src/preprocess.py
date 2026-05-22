@@ -37,8 +37,11 @@ import torch
 import torchaudio
 
 REPO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ltx2"))
-# ltx-pipelines on path via ltx2/
+_ltx_ext = os.path.join(REPO_DIR, "external", "LTX-2", "packages")
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-trainer", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-pipelines", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-core", "src"))
+sys.path.insert(0, os.path.join(REPO_DIR, "ltx2"))
 
 MODEL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEMMA_DIR = os.environ.get("GEMMA_DIR", "gemma-3-12b-it-qat-q4_0-unquantized")
@@ -195,7 +198,7 @@ def main():
     from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
     from ltx_core.types import Audio
     from ltx_pipelines.utils.blocks import AudioConditioner
-    from ltx_pipelines.utils.media_io import decode_audio_from_file
+    from audio_utils import decode_audio_from_file
     from ltx_trainer.model_loader import load_text_encoder, load_embeddings_processor
 
     if args.gpu is not None:

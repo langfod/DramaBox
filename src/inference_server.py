@@ -7,6 +7,7 @@ This server loads everything once and keeps it warm.
 
 We import and call the same code paths as inference.py but cache the heavy objects.
 """
+import collections
 import json
 import logging
 import os
@@ -16,10 +17,16 @@ import time
 from pathlib import Path
 
 import torch
-import torchaudio
+#import torchaudio
+import threading
+import xxhash
 
 # Setup paths
 APP_DIR = Path(__file__).parent.parent
+_LTX_EXT = APP_DIR / "external" / "LTX-2" / "packages"
+sys.path.insert(0, str(_LTX_EXT / "ltx-trainer" / "src"))
+sys.path.insert(0, str(_LTX_EXT / "ltx-pipelines" / "src"))
+sys.path.insert(0, str(_LTX_EXT / "ltx-core" / "src"))
 sys.path.insert(0, str(APP_DIR / "ltx2"))
 sys.path.insert(0, str(APP_DIR / "src"))
 
@@ -43,7 +50,7 @@ from ltx_core.tools import AudioLatentTools
 from ltx_core.types import Audio, AudioLatentShape, VideoPixelShape
 from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
 from ltx_pipelines.utils.blocks import AudioConditioner, AudioDecoder, PromptEncoder
-from ltx_pipelines.utils.media_io import decode_audio_from_file
+from audio_utils import decode_audio_from_file, save_to_wav
 from ltx_pipelines.utils.denoisers import GuidedDenoiser
 from ltx_pipelines.utils.samplers import euler_denoising_loop
 from safetensors import safe_open
@@ -90,7 +97,8 @@ def auto_rescale_for_cfg(cfg: float) -> float:
 
 class TTSServer:
     def __init__(self, checkpoint=None, full_checkpoint=None, gemma_root=None,
-                 device="cuda", dtype="bf16", compile_model=True, bnb_4bit=True):
+                 device="cuda", dtype="bf16", compile_model=True, bnb_4bit=True,
+                 cpu_offload=False, use_int8=False, int8_checkpoint=None, cache_ref=False, ref_cache_folder=APP_DIR.joinpath("output_cache")):
         MODELS = APP_DIR / "models"
         self.checkpoint = checkpoint or str(MODELS / "ltx-2.3-22b-dev-audio-only-v13-merged.safetensors")
         self.full_checkpoint = full_checkpoint or os.environ.get(
@@ -103,6 +111,17 @@ class TTSServer:
         self.dtype = torch.float16 if dtype == "fp16" else torch.bfloat16
         self.compile_model = compile_model
         self.bnb_4bit = bnb_4bit
+        self.cpu_offload = cpu_offload
+        self.use_int8 = use_int8
+        self.int8_checkpoint = int8_checkpoint
+        self.cache_ref = cache_ref
+        self._cache_dir = Path(ref_cache_folder)
+        if self.cache_ref:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            logging.info(f"Ref latent cache enabled: {self._cache_dir}")
+        self._ref_lru: collections.OrderedDict = collections.OrderedDict()
+        self._ref_lru_max = 8
+        self._ref_lru_lock = threading.Lock()
         self.patchifier = AudioPatchifier(patch_size=1)
 
         # Cached models
@@ -114,7 +133,31 @@ class TTSServer:
         logging.info(f"TTSServer loading on {device}...")
         t0 = time.time()
         self._load_all()
+        if self.cpu_offload:
+            self._apply_cpu_offload()
         logging.info(f"All models loaded in {time.time()-t0:.1f}s — ready for requests")
+
+    def _offload(self, *modules):
+        for m in modules:
+            if m is not None and hasattr(m, 'to'):
+                m.to('cpu')
+        torch.cuda.empty_cache()
+
+    def _recall(self, *modules):
+        for m in modules:
+            if m is not None and hasattr(m, 'to'):
+                if next(m.parameters(), None) is None or next(m.parameters()).device != self.device:
+                    m.to(self.device)
+
+    def _apply_cpu_offload(self):
+        pe, ac, ad = self._prompt_encoder, self._audio_conditioner, self._audio_decoder
+        self._offload(
+            getattr(pe, '_warm_text_encoder', None),
+            getattr(ac, '_warm_encoder', None),
+            getattr(ad, '_warm_decoder', None),
+            getattr(ad, '_warm_vocoder', None),
+        )
+        logging.info("CPU offload active — non-transformer models parked in CPU RAM")
 
     def _load_all(self):
         # 1. Prompt encoder (Gemma + embeddings processor kept warm)
@@ -194,6 +237,20 @@ class TTSServer:
             self._velocity_model = torch.compile(self._velocity_model, mode="default", dynamic=True)
             logging.info(f"  Compiled: {time.time()-t0:.1f}s (first call triggers actual compilation)")
 
+        # INT8 weight replacement (applied after compile so the compiled graph
+        # still references the same module, but before the first forward pass)
+        if self.use_int8 and self.int8_checkpoint:
+            t0 = time.time()
+            from load_int8 import load_int8_dit_torchao, load_int8_dit
+            try:
+                load_int8_dit_torchao(self._velocity_model, self.int8_checkpoint,
+                                      device=str(self.device))
+                logging.info(f"  INT8 (torchao runtime): {time.time()-t0:.1f}s")
+            except ImportError:
+                load_int8_dit(self._velocity_model, self.int8_checkpoint,
+                              device=str(self.device))
+                logging.info(f"  INT8 (dequantized BF16 — install torchao for runtime INT8): {time.time()-t0:.1f}s")
+
         # 4. Audio decoder (VAE decoder + vocoder kept warm)
         t0 = time.time()
         self._audio_decoder = AudioDecoder(
@@ -233,26 +290,94 @@ class TTSServer:
         state = audio_tools.create_initial_state(device=self.device, dtype=self.dtype)
 
         # Voice ref conditioning
+        if voice_ref:
+            logging.info(f"Voice ref provided: {voice_ref}")
+            if not os.path.exists(voice_ref):
+                logging.warning(f"Voice ref {voice_ref} not found, skipping voice conditioning")
+                voice_ref = None
         if voice_ref and os.path.exists(voice_ref):
             t0 = time.time()
-            voice = decode_audio_from_file(voice_ref, self.device, 0.0, ref_duration)
-            w = voice.waveform
-            if w.dim() == 2:
-                if w.shape[0] == 1:
-                    w = w.repeat(2, 1)
-                w = w.unsqueeze(0)
-            elif w.dim() == 3 and w.shape[1] == 1:
-                w = w.repeat(1, 2, 1)
-            target_samples = int(ref_duration * voice.sampling_rate)
-            if w.shape[-1] < target_samples:
-                w = w.repeat(1, 1, (target_samples // w.shape[-1]) + 1)
-            w = w[..., :target_samples]
-            peak = w.abs().max()
-            if peak > 0:
-                w = w * (10 ** (-4.0 / 20) / peak)
-            voice = Audio(waveform=w, sampling_rate=voice.sampling_rate)
-            ref_latent = self._audio_conditioner(lambda enc: vae_encode_audio(voice, enc, None))
-            cond = AudioConditionByReferenceLatent(latent=ref_latent.to(self.device, self.dtype), strength=1.0)
+            ref_latent = None
+            cache_path = None
+
+            # Hash the file (needed for both LRU and disk cache)
+            h = xxhash.xxh3_64()
+            with open(voice_ref, "rb") as _f:
+                for _chunk in iter(lambda: _f.read(1 << 20), b""):
+                    h.update(_chunk)
+            digest = h.hexdigest()
+            lru_key = (digest, ref_duration)
+
+            # 1. In-memory LRU
+            with self._ref_lru_lock:
+                if lru_key in self._ref_lru:
+                    self._ref_lru.move_to_end(lru_key)
+                    ref_latent = self._ref_lru[lru_key]
+                    logging.info(f"Ref LRU hit: {Path(voice_ref).stem}")
+
+            # 2. Disk cache
+            if ref_latent is None and self.cache_ref:
+                stem = Path(voice_ref).stem
+                cache_path = self._cache_dir / f"{stem}_{digest}_{ref_duration:.1f}s.pt"
+                if cache_path.exists():
+                    try:
+                        ref_latent = torch.load(
+                            cache_path, map_location="cpu", weights_only=True
+                        )
+                        logging.info(f"Ref disk hit: {cache_path.name}")
+                        with self._ref_lru_lock:
+                            self._ref_lru[lru_key] = ref_latent
+                            self._ref_lru.move_to_end(lru_key)
+                            if len(self._ref_lru) > self._ref_lru_max:
+                                self._ref_lru.popitem(last=False)
+                    except Exception as e:
+                        logging.warning(f"Ref disk load failed ({e}), re-encoding")
+                        ref_latent = None
+
+            # 3. VAE encode
+            if ref_latent is None:
+                if self.cpu_offload:
+                    self._recall(getattr(self._audio_conditioner, '_warm_encoder', None))
+                voice = decode_audio_from_file(voice_ref, self.device, 0.0, ref_duration)
+                w = voice.waveform
+                if w.dim() == 2:
+                    if w.shape[0] == 1:
+                        w = w.repeat(2, 1)
+                    w = w.unsqueeze(0)
+                elif w.dim() == 3 and w.shape[1] == 1:
+                    w = w.repeat(1, 2, 1)
+                target_samples = int(ref_duration * voice.sampling_rate)
+                if w.shape[-1] < target_samples:
+                    w = w.repeat(1, 1, (target_samples // w.shape[-1]) + 1)
+                w = w[..., :target_samples]
+                peak = w.abs().max()
+                if peak > 0:
+                    w = w * (10 ** (-4.0 / 20) / peak)
+                voice = Audio(waveform=w, sampling_rate=voice.sampling_rate)
+                _gpu_latent = self._audio_conditioner(lambda enc: vae_encode_audio(voice, enc, None))
+                if self.cpu_offload:
+                    self._offload(getattr(self._audio_conditioner, '_warm_encoder', None))
+                ref_latent = _gpu_latent.detach().cpu()
+
+                with self._ref_lru_lock:
+                    self._ref_lru[lru_key] = ref_latent
+                    self._ref_lru.move_to_end(lru_key)
+                    if len(self._ref_lru) > self._ref_lru_max:
+                        self._ref_lru.popitem(last=False)
+
+                if self.cache_ref and cache_path is not None:
+                    _dest = cache_path
+                    def _write(_t=ref_latent, _p=_dest):
+                        try:
+                            torch.save(_t, _p)
+                            logging.info(f"Ref disk saved: {_p.name}")
+                        except Exception as _e:
+                            logging.warning(f"Ref disk write failed: {_e}")
+                    threading.Thread(target=_write, daemon=True).start()
+
+            cond = AudioConditionByReferenceLatent(
+                latent=ref_latent.to(self.device, self.dtype), strength=1.0
+            )
             state = cond.apply_to(state, audio_tools)
             logging.info(f"Voice ref: {time.time()-t0:.2f}s")
 
@@ -263,10 +388,16 @@ class TTSServer:
 
         # Prompt encode
         t0 = time.time()
+        if self.cpu_offload:
+            pe = self._prompt_encoder
+            self._recall(getattr(pe, '_warm_text_encoder', None))
         prompts = [prompt, DEFAULT_NEG] if cfg_scale > 1.0 else [prompt]
         ctx = self._prompt_encoder(prompts, streaming_prefetch_count=None)
         a_ctx = ctx[0].audio_encoding
         a_ctx_neg = ctx[1].audio_encoding if cfg_scale > 1.0 else None
+        if self.cpu_offload:
+            pe = self._prompt_encoder
+            self._offload(getattr(pe, '_warm_text_encoder', None))
         logging.info(f"Prompt: {time.time()-t0:.2f}s")
 
         # Denoiser
@@ -322,7 +453,15 @@ class TTSServer:
             latent = patched
 
         t0 = time.time()
+        if self.cpu_offload:
+            ad = self._audio_decoder
+            self._recall(getattr(ad, '_warm_decoder', None),
+                         getattr(ad, '_warm_vocoder', None))
         decoded = self._audio_decoder(latent)
+        if self.cpu_offload:
+            ad = self._audio_decoder
+            self._offload(getattr(ad, '_warm_decoder', None),
+                          getattr(ad, '_warm_vocoder', None))
         logging.info(f"Decode: {time.time()-t0:.2f}s")
 
         total = time.time() - t_total
@@ -344,7 +483,7 @@ class TTSServer:
                 wav_cpu = mono_wm_t if wav_cpu.shape[0] == 1 else mono_wm_t.repeat(wav_cpu.shape[0], 1)
             except Exception as e:
                 logging.warning(f"Perth watermark skipped ({e})")
-        torchaudio.save(output, wav_cpu, sr)
+        save_to_wav(output, wav_cpu, sr)
         logging.info(f"Saved: {output}")
         return output
 
@@ -358,10 +497,12 @@ if __name__ == "__main__":
     p.add_argument("--no-bnb-4bit", action="store_true",
                    help="Disable bitsandbytes 4-bit path (default: on, since the default "
                         "unsloth Gemma checkpoint is pre-quantized).")
+    p.add_argument("--cpu-offload", action="store_true",
+                   help="Park non-transformer models in CPU RAM between uses to save VRAM")
     args = p.parse_args()
 
     server = TTSServer(device=args.device, dtype=args.dtype, compile_model=not args.no_compile,
-                       bnb_4bit=not args.no_bnb_4bit)
+                       bnb_4bit=not args.no_bnb_4bit, cpu_offload=args.cpu_offload)
 
     # First call - includes any warmup
     logging.info("=== First request ===")

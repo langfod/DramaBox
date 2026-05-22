@@ -10,6 +10,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Callable, TypeVar
 
 import torch
@@ -21,9 +22,11 @@ from ltx_core.components.patchifiers import AudioPatchifier, VideoLatentPatchifi
 from ltx_core.components.protocols import DiffusionStepProtocol
 from ltx_core.layer_streaming import LayerStreamingWrapper
 from ltx_core.loader import SDOps
+from ltx_core.loader.module_ops import ModuleOps
 from ltx_core.loader.primitives import LoraPathStrengthAndSDOps
 from ltx_core.loader.registry import DummyRegistry, Registry
 from ltx_core.loader.single_gpu_model_builder import SingleGPUModelBuilder as Builder
+from ltx_core.loader.sft_loader import SafetensorsModelStateDictLoader
 from ltx_core.model.audio_vae import (
     AUDIO_VAE_DECODER_COMFY_KEYS_FILTER,
     AUDIO_VAE_ENCODER_COMFY_KEYS_FILTER,
@@ -76,6 +79,38 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 _M = TypeVar("_M", bound=torch.nn.Module)
+
+
+class _DummyVideoEmbed(torch.nn.Module):
+    """Zero-output placeholder for video_aggregate_embed in audio-only mode."""
+    def __init__(self, out_features: int) -> None:
+        super().__init__()
+        self.out_features = out_features
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(x.shape[0], x.shape[1], self.out_features,
+                           device=x.device, dtype=x.dtype)
+
+
+def _strip_ep_video_components(ep: torch.nn.Module) -> torch.nn.Module:
+    """Remove video connector and replace video_aggregate_embed with a dummy.
+    Safe to call on meta-device models (out_features is an int, not a tensor)."""
+    if hasattr(ep, "video_connector"):
+        del ep.video_connector
+        ep.video_connector = None
+    fe = getattr(ep, "feature_extractor", None)
+    if fe is not None and hasattr(fe, "video_aggregate_embed"):
+        out_f = fe.video_aggregate_embed.out_features
+        del fe.video_aggregate_embed
+        fe.video_aggregate_embed = _DummyVideoEmbed(out_f)
+    return ep
+
+
+_EP_VIDEO_STRIP_OP = ModuleOps(
+    name="audio_only_strip_video",
+    matcher=lambda _: True,
+    mutator=_strip_ep_video_components,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -346,14 +381,19 @@ class PromptEncoder:
             module_ops=(GEMMA_MODEL_OPS, *module_ops),
             registry=registry or DummyRegistry(),
         )
+        _audio_only_cache_path = str(
+            Path(checkpoint_path).with_name(
+                Path(checkpoint_path).stem + "_audio_only.safetensors"
+            )
+        )
+        _ep_cache_exists = audio_only and Path(_audio_only_cache_path).is_file()
         self._embeddings_processor_builder = Builder(
-            model_path=checkpoint_path,
+            model_path=_audio_only_cache_path if _ep_cache_exists else checkpoint_path,
             model_class_configurator=EmbeddingsProcessorConfigurator,
-            model_sd_ops=EMBEDDINGS_PROCESSOR_KEY_OPS,
+            model_sd_ops=None if _ep_cache_exists else EMBEDDINGS_PROCESSOR_KEY_OPS,
+            module_ops=(_EP_VIDEO_STRIP_OP,) if _ep_cache_exists else (),
             registry=registry or DummyRegistry(),
         )
-
-        # Warm mode: build and keep models on GPU
         self._warm_text_encoder = None
         self._warm_embeddings_processor = None
         if warm:
@@ -388,21 +428,13 @@ class PromptEncoder:
 
                 # 2. Replace video_aggregate_embed with a dummy that returns zeros
                 fe = ep.feature_extractor
-                if hasattr(fe, 'video_aggregate_embed') and fe.video_aggregate_embed is not None:
+                if hasattr(fe, 'video_aggregate_embed') and not isinstance(fe.video_aggregate_embed, _DummyVideoEmbed):
                     try:
                         freed += sum(p.numel() * p.element_size() for p in fe.video_aggregate_embed.parameters() if not p.is_meta)
                     except Exception:
                         pass
                     out_features = fe.video_aggregate_embed.out_features
                     del fe.video_aggregate_embed
-                    # Dummy that returns zeros with correct shape
-                    class _DummyVideoEmbed(torch.nn.Module):
-                        def __init__(self, out_f):
-                            super().__init__()
-                            self.out_features = out_f
-                        def forward(self, x):
-                            return torch.zeros(x.shape[0], x.shape[1], self.out_features,
-                                             device=x.device, dtype=x.dtype)
                     fe.video_aggregate_embed = _DummyVideoEmbed(out_features)
 
             # Now move the (post-strip) module onto the target device.
@@ -429,6 +461,18 @@ class PromptEncoder:
                         audio_encoded, _ = _ep.audio_connector(audio_features, additive_attention_mask)
                     return video_features, audio_encoded, binary_mask
                 ep.create_embeddings = _audio_only_create
+
+                if not _ep_cache_exists:
+                    try:
+                        import json
+                        from safetensors.torch import save_file as _save_sft
+                        _orig_meta = SafetensorsModelStateDictLoader().metadata(checkpoint_path)
+                        _cpu_sd = {k: v.cpu() for k, v in ep.state_dict().items()}
+                        _save_sft(_cpu_sd, _audio_only_cache_path,
+                                  metadata={"config": json.dumps(_orig_meta)})
+                        _log.info(f"Saved audio-only EP cache → {_audio_only_cache_path}")
+                    except Exception as _e:
+                        _log.warning(f"Could not save audio-only EP cache: {_e}")
 
                 torch.cuda.empty_cache()
                 import gc; gc.collect()
@@ -465,7 +509,7 @@ class PromptEncoder:
 
         from_kwargs = {
             "device_map": str(self._device),
-            "torch_dtype": self._dtype,
+            "dtype": self._dtype,
         }
         if prequantized:
             logging.info(

@@ -90,13 +90,31 @@ class SingleGPUModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType],
         return state_dict
 
     def _return_model(self, meta_model: ModelType, device: torch.device) -> ModelType:
-        uninitialized_params = [name for name, param in meta_model.named_parameters() if str(param.device) == "meta"]
-        uninitialized_buffers = [name for name, buffer in meta_model.named_buffers() if str(buffer.device) == "meta"]
+        uninitialized_params = [
+            name for name, param in meta_model.named_parameters()
+            if str(param.device) == "meta"
+            #if str(param.device) == "meta" and "video_" not in name
+        ]
+        uninitialized_buffers = [
+            name for name, buffer in meta_model.named_buffers()
+            if str(buffer.device) == "meta"
+        ]
         if uninitialized_params or uninitialized_buffers:
             logger.warning(f"Uninitialized parameters or buffers: {uninitialized_params + uninitialized_buffers}")
             return meta_model
-        retval = meta_model.to(device)
-        return retval
+        # Materialize any remaining meta params (e.g. intentionally-unloaded video params)
+        # as empty CPU tensors so .to(device) doesn't raise NotImplementedError.
+        for module in meta_model.modules():
+            for name, param in list(module._parameters.items()):
+                if param is not None and param.device.type == "meta":
+                    module._parameters[name] = torch.nn.Parameter(
+                        torch.empty(param.shape, dtype=param.dtype, device="cpu"),
+                        requires_grad=param.requires_grad,
+                    )
+            for name, buf in list(module._buffers.items()):
+                if buf is not None and buf.device.type == "meta":
+                    module._buffers[name] = torch.empty(buf.shape, dtype=buf.dtype, device="cpu")
+        return meta_model.to(device)
 
     def build(
         self,

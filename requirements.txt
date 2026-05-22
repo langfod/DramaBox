@@ -1,3 +1,6 @@
+# This is mainly meant for HF Spaces, but can be used in other contexts as well.
+# See requirements-cuda12.txt for local CUDA version of this file.
+
 torch==2.8.0
 torchaudio==2.8.0
 # pydantic 2.11+ emits bool-shorthand `additionalProperties: True` which crashes
@@ -23,4 +26,5 @@ bitsandbytes>=0.45.0
 gradio==5.7.1
 spaces>=0.30.0
 soundfile>=0.12.0
+xxhash>=3.7.0
 resemble-perth @ git+https://github.com/resemble-ai/Perth.git@master

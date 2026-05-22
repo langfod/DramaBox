@@ -32,8 +32,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 REPO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ltx2"))
-# ltx-pipelines already on path via ltx2/
+_ltx_ext = os.path.join(REPO_DIR, "external", "LTX-2", "packages")
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-trainer", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-pipelines", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-core", "src"))
+sys.path.insert(0, os.path.join(REPO_DIR, "ltx2"))
 
 MODEL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

@@ -4,7 +4,7 @@ from collections.abc import Generator, Iterator
 from fractions import Fraction
 from io import BytesIO
 
-import av
+#import av
 import numpy as np
 import torch
 from einops import rearrange
@@ -130,70 +130,70 @@ def decode_image(image_path: str) -> np.ndarray:
     return np_array
 
 
-def _write_audio(container: av.container.Container, audio_stream: av.audio.AudioStream, audio: Audio) -> None:
-    samples = audio.waveform
-    if samples.ndim == 1:
-        samples = samples[:, None]
-
-    if samples.shape[1] != 2 and samples.shape[0] == 2:
-        samples = samples.T
-
-    if samples.shape[1] != 2:
-        raise ValueError(f"Expected samples with 2 channels; got shape {samples.shape}.")
-
-    # Convert to int16 packed for ingestion; resampler converts to encoder fmt.
-    if samples.dtype != torch.int16:
-        samples = torch.clip(samples, -1.0, 1.0)
-        samples = (samples * 32767.0).to(torch.int16)
-
-    frame_in = av.AudioFrame.from_ndarray(
-        samples.contiguous().reshape(1, -1).cpu().numpy(),
-        format="s16",
-        layout="stereo",
-    )
-    frame_in.sample_rate = audio.sampling_rate
-
-    _resample_audio(container, audio_stream, frame_in)
-
-
-def _prepare_audio_stream(container: av.container.Container, audio_sample_rate: int) -> av.audio.AudioStream:
-    """
-    Prepare the audio stream for writing.
-    """
-    audio_stream = container.add_stream("aac", rate=audio_sample_rate)
-    audio_stream.codec_context.sample_rate = audio_sample_rate
-    audio_stream.codec_context.layout = "stereo"
-    audio_stream.codec_context.time_base = Fraction(1, audio_sample_rate)
-    return audio_stream
+#def _write_audio(container: av.container.Container, audio_stream: av.audio.AudioStream, audio: Audio) -> None:
+#    samples = audio.waveform
+#    if samples.ndim == 1:
+#        samples = samples[:, None]
+#
+#    if samples.shape[1] != 2 and samples.shape[0] == 2:
+#        samples = samples.T
+#
+#    if samples.shape[1] != 2:
+#        raise ValueError(f"Expected samples with 2 channels; got shape {samples.shape}.")
+#
+#    # Convert to int16 packed for ingestion; resampler converts to encoder fmt.
+#    if samples.dtype != torch.int16:
+#        samples = torch.clip(samples, -1.0, 1.0)
+#        samples = (samples * 32767.0).to(torch.int16)
+#
+#    frame_in = av.AudioFrame.from_ndarray(
+#        samples.contiguous().reshape(1, -1).cpu().numpy(),
+#        format="s16",
+#        layout="stereo",
+#    )
+#    frame_in.sample_rate = audio.sampling_rate
+#
+#    _resample_audio(container, audio_stream, frame_in)
 
 
-def _resample_audio(
-    container: av.container.Container, audio_stream: av.audio.AudioStream, frame_in: av.AudioFrame
-) -> None:
-    cc = audio_stream.codec_context
+#def _prepare_audio_stream(container: av.container.Container, audio_sample_rate: int) -> av.audio.AudioStream:
+#    """
+#    Prepare the audio stream for writing.
+#    """
+#    audio_stream = container.add_stream("aac", rate=audio_sample_rate)
+#    audio_stream.codec_context.sample_rate = audio_sample_rate
+#    audio_stream.codec_context.layout = "stereo"
+#    audio_stream.codec_context.time_base = Fraction(1, audio_sample_rate)
+#    return audio_stream
 
-    # Use the encoder's format/layout/rate as the *target*
-    target_format = cc.format or "fltp"  # AAC → usually fltp
-    target_layout = cc.layout or "stereo"
-    target_rate = cc.sample_rate or frame_in.sample_rate
 
-    audio_resampler = av.audio.resampler.AudioResampler(
-        format=target_format,
-        layout=target_layout,
-        rate=target_rate,
-    )
-
-    audio_next_pts = 0
-    for rframe in audio_resampler.resample(frame_in):
-        if rframe.pts is None:
-            rframe.pts = audio_next_pts
-        audio_next_pts += rframe.samples
-        rframe.sample_rate = frame_in.sample_rate
-        container.mux(audio_stream.encode(rframe))
-
-    # flush audio encoder
-    for packet in audio_stream.encode():
-        container.mux(packet)
+#def _resample_audio(
+#    container: av.container.Container, audio_stream: av.audio.AudioStream, frame_in: av.AudioFrame
+#) -> None:
+#    cc = audio_stream.codec_context
+#
+#    # Use the encoder's format/layout/rate as the *target*
+#    target_format = cc.format or "fltp"  # AAC → usually fltp
+#    target_layout = cc.layout or "stereo"
+#    target_rate = cc.sample_rate or frame_in.sample_rate
+#
+#    audio_resampler = av.audio.resampler.AudioResampler(
+#        format=target_format,
+#        layout=target_layout,
+#        rate=target_rate,
+#    )
+#
+#    audio_next_pts = 0
+#    for rframe in audio_resampler.resample(frame_in):
+#        if rframe.pts is None:
+#            rframe.pts = audio_next_pts
+#        audio_next_pts += rframe.samples
+#        rframe.sample_rate = frame_in.sample_rate
+#        container.mux(audio_stream.encode(rframe))
+#
+#    # flush audio encoder
+#    for packet in audio_stream.encode():
+#        container.mux(packet)
 
 
 def encode_video(
@@ -253,17 +253,17 @@ _INT_FORMAT_MAX: dict[str, float] = {
 }
 
 
-def _audio_frame_to_float(frame: av.AudioFrame) -> np.ndarray:
-    """Convert an audio frame to a float32 ndarray with values in [-1, 1] and shape (channels, samples)."""
-    fmt = frame.format.name
-    arr = frame.to_ndarray().astype(np.float32)
-    if fmt in _INT_FORMAT_MAX:
-        arr = arr / _INT_FORMAT_MAX[fmt]
-    if not frame.format.is_planar:
-        # Interleaved formats have shape (1, samples * channels) — reshape to (channels, samples).
-        channels = len(frame.layout.channels)
-        arr = arr.reshape(-1, channels).T
-    return arr
+#def _audio_frame_to_float(frame: av.AudioFrame) -> np.ndarray:
+#    """Convert an audio frame to a float32 ndarray with values in [-1, 1] and shape (channels, samples)."""
+#    fmt = frame.format.name
+#    arr = frame.to_ndarray().astype(np.float32)
+#    if fmt in _INT_FORMAT_MAX:
+#        arr = arr / _INT_FORMAT_MAX[fmt]
+#    if not frame.format.is_planar:
+#        # Interleaved formats have shape (1, samples * channels) — reshape to (channels, samples).
+#        channels = len(frame.layout.channels)
+#        arr = arr.reshape(-1, channels).T
+#    return arr
 
 
 def get_videostream_fps(path: str) -> float:

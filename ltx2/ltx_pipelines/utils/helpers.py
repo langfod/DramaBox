@@ -16,15 +16,16 @@ from ltx_core.text_encoders.gemma import GemmaTextEncoder
 from ltx_core.tools import LatentTools
 from ltx_core.types import AudioLatentShape, LatentState, VideoLatentShape, VideoPixelShape
 from ltx_pipelines.utils.args import ImageConditioningInput
-from ltx_pipelines.utils.media_io import (
-    decode_audio_from_file,
-    decode_image,
-    decode_video_from_file,
-    get_videostream_fps,
-    load_image_and_preprocess,
-    resize_aspect_ratio_preserving,
-    video_preprocess,
-)
+#from ltx_pipelines.utils.media_io import (
+#    decode_audio_from_file,
+#    decode_image,
+#    decode_video_from_file,
+#    get_videostream_fps,
+#    load_image_and_preprocess,
+#    resize_aspect_ratio_preserving,
+#    video_preprocess,
+#)
+from audio_utils import decode_audio_from_file
 
 
 def get_device() -> torch.device:

@@ -37,8 +37,11 @@ import torch
 import torchaudio
 
 REPO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ltx2"))
-# ltx-pipelines already on path via ltx2/
+_ltx_ext = os.path.join(REPO_DIR, "external", "LTX-2", "packages")
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-trainer", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-pipelines", "src"))
+sys.path.insert(0, os.path.join(_ltx_ext, "ltx-core", "src"))
+sys.path.insert(0, os.path.join(REPO_DIR, "ltx2"))
 
 # Also add the local directory so audio_conditioning.py is importable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -311,7 +314,7 @@ def main():
     from ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
     from ltx_pipelines.utils.denoisers import GuidedDenoiser, SimpleDenoiser
     from ltx_pipelines.utils.gpu_model import gpu_model
-    from ltx_pipelines.utils.media_io import decode_audio_from_file
+    from audio_utils import decode_audio_from_file
     from ltx_pipelines.utils.samplers import euler_denoising_loop, heun_denoising_loop
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

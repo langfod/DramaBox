@@ -5,24 +5,109 @@ Loads the warm TTSServer once, then handles requests at ~2.5 s each. All
 generated audio is invisibly watermarked with Resemble Perth before being
 returned to the user.
 """
+import argparse
+import datetime
 import logging
 import os
 import sys
 import tempfile
 import time
 
+from pathlib import Path
 import gradio as gr
-import spaces
+import numpy as np
+import torch
+import warnings
+
+warnings.filterwarnings("ignore", module="torch", category=UserWarning)
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+try:
+    import spaces
+    _spaces_gpu = spaces.GPU
+    _compile_model = False  # torch.compile causes issues under ZeroGPU's brief GPU windows
+except ImportError:
+    _compile_model = True
+
+    def _spaces_gpu(**kwargs):
+        return lambda f: f
+
+try:
+    import perth
+    ENABLE_WATERMARK = True
+except ImportError:
+    ENABLE_WATERMARK = False
 
 # Local src import.
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "src"))
 from inference_server import TTSServer  # noqa: E402
-from model_downloader import get_all_paths  # noqa: E402
+from model_downloader import get_all_paths, DEFAULT_CACHE  # noqa: E402
+from audio_utils import save_to_wav_async, float32_to_int16, tensor_audio_to_numpy
 
+_HERE = os.getcwd() # Path(__file__).parent.parent
+if (Path.cwd().joinpath("assets")).exists():
+    _HERE = Path.cwd()
+    logging.info(f"Using data directory: {_HERE}")
+elif (Path(__file__).parent.parent.joinpath("assets")).exists():
+    _HERE = Path(__file__).parent.parent
+    logging.info(f"Using data directory: {_HERE}")
+else:
+    print("Assets directory not found.")
+    exit(1)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logging.info("Fetching DramaBox checkpoints from HuggingFace (cached after first run)...")
-PATHS = get_all_paths()
+INT8_REPO = "moe2382/dramabox-dit-int8"
+INT8_FILE = "dramabox-dit-int8-selective.safetensors"
+
+_parser = argparse.ArgumentParser(add_help=False)
+_parser.add_argument("--int8", action="store_true",
+                     help="Load pre-quantized INT8 DiT weights")
+_parser.add_argument("--cpu-offload", action="store_true",
+                     help="Park non-transformer models in CPU RAM between uses to save VRAM")
+_parser.add_argument("--cache-ref", action="store_true",
+                     help="Cache VAE-encoded reference audio latents in output_cache/")
+_parser.add_argument("--cache-ref-folder", type=str, default="output_cache/",
+                     help="Folder to cache VAE-encoded reference audio latents")
+_parser.add_argument("--output_folder", type=str, default="output/",
+                     help="Folder for other output files")
+_args, _ = _parser.parse_known_args()
+USE_INT8 = _args.int8 or os.environ.get("USE_INT8",    "0") == "1"
+CPU_OFFLOAD = _args.cpu_offload or os.environ.get("CPU_OFFLOAD", "0") == "1"
+CACHE_REF = _args.cache_ref or os.environ.get("CACHE_REF",   "0") == "1"
+OUTPUT_FOLDER = _args.output_folder or os.environ.get("OUTPUT_FOLDER", _HERE.joinpath("output"))
+REF_CACHE_FOLDER = _args.cache_ref_folder or os.environ.get("REF_CACHE_FOLDER", _HERE.joinpath("output_cache"))
+Path(OUTPUT_FOLDER).mkdir(parents=True, exist_ok=True)
+Path(REF_CACHE_FOLDER).mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+
+logging.info(f"CUDA Available: {torch.cuda.is_available()}")
+logging.info(f"PyTorch CUDA Version: {torch.version.cuda}")
+logging.info(f"GPU Device Count: {torch.cuda.device_count()}")
+if torch.cuda.is_available():
+    logging.info(f"GPU Name: {torch.cuda.get_device_name(0)}")
+
+logging.info(
+    "Fetching DramaBox checkpoints from HuggingFace (cached after first run)...")
+MODEL_PATH= str(_HERE.joinpath("models"))
+PATHS = get_all_paths(MODEL_PATH)
+
+_int8_path = None
+if USE_INT8:
+    from huggingface_hub import hf_hub_download
+    logging.info(f"Downloading INT8 DiT weights from {INT8_REPO}...")
+    hf_hub_download(
+        repo_id=INT8_REPO,
+        filename="config.json",
+        cache_dir=MODEL_PATH,
+        token=os.environ.get("HF_TOKEN"),
+    )
+    _int8_path = hf_hub_download(
+        repo_id=INT8_REPO,
+        filename=INT8_FILE,
+        cache_dir=MODEL_PATH,
+        token=os.environ.get("HF_TOKEN"),
+    )
 
 # Module-level warm load (same pattern as IndexTTS-2-Demo on ZeroGPU). The
 # `spaces` package patches torch so that .to("cuda") at import time pins the
@@ -35,8 +120,14 @@ tts = TTSServer(
     gemma_root=PATHS["gemma_root"],
     device="cuda",
     dtype=os.environ.get("LTX_DTYPE", "bf16"),
-    compile_model=False,                  # torch.compile breaks under ZeroGPU's brief GPU windows
+    # torch.compile breaks under ZeroGPU's brief GPU windows
+    compile_model=_compile_model,
     bnb_4bit=True,                        # unsloth Gemma is pre-quantized
+    cpu_offload=CPU_OFFLOAD,
+    use_int8=USE_INT8,
+    int8_checkpoint=_int8_path,
+    cache_ref=CACHE_REF,
+    ref_cache_folder=REF_CACHE_FOLDER
 )
 logging.info("TTSServer ready.")
 
@@ -44,7 +135,7 @@ logging.info("TTSServer ready.")
 # ── Example prompts shipped with a matching voice reference ──────────────────
 # Files live under assets/voices/ so users can click a row and generate
 # without uploading anything.
-_VOICES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "voices")
+_VOICES_DIR = _HERE.joinpath("assets", "voices")
 
 EXAMPLES: list[tuple[str, str, str]] = [
     (
@@ -164,25 +255,33 @@ EXAMPLES: list[tuple[str, str, str]] = [
 ]
 
 
-@spaces.GPU(duration=120)
+@_spaces_gpu(duration=120)
 def on_generate(prompt: str, audio_ref, cfg: float, stg: float, dur_mult: float,
                 gen_dur: float, ref_dur: float, seed: int):
     if not prompt or not prompt.strip():
         raise gr.Error("Prompt is empty.")
+    now = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"dramabox_{now}.wav"
+    output = Path(OUTPUT_FOLDER).joinpath(filename)
+    
     t0 = time.time()
-    ref_path = audio_ref if audio_ref and os.path.exists(str(audio_ref)) else None
-    output = tempfile.mktemp(suffix=".wav", prefix="dramabox_", dir="output")
-    tts.generate_to_file(
+    ref_path = audio_ref if audio_ref and os.path.exists(
+        str(audio_ref)) else None
+
+    waveform, sr = tts.generate(
         prompt=prompt,
-        output=output,
         voice_ref=ref_path,
         cfg_scale=cfg, stg_scale=stg,
         duration_multiplier=dur_mult, seed=int(seed),
         gen_duration=float(gen_dur),
-        ref_duration=float(ref_dur),
+        ref_duration=float(ref_dur)
     )
     elapsed = time.time() - t0
+
+    wave_file_thread = save_to_wav_async(output.resolve(), waveform, sr)
+    wave_file_thread.join()
     logging.info(f"Generated in {elapsed:.2f}s -> {output}")
+
     return output
 
 
@@ -206,8 +305,6 @@ _BANNER_CSS = """
 
 with gr.Blocks(
     title="DramaBox — Expressive TTS",
-    theme=gr.themes.Default(),
-    css=_BANNER_CSS,
     analytics_enabled=False,
 ) as app:
     gr.Markdown("# 🎭 DramaBox — Expressive TTS with Voice Cloning")
@@ -218,7 +315,8 @@ with gr.Blocks(
         '<strong>DramaBox</strong> is <strong>Resemble AI\'s</strong> expressive TTS, '
         'trained on top of the LTX-2.3 audio branch under the LTX-2 Community License. '
         'Huge thanks to the Lightricks team for open-sourcing the base.'
-        '</div>'
+        '</div>',
+        padding=True,
     )
     gr.Markdown(
         "Write a scene prompt, optionally upload a 10-second voice reference, "
@@ -244,8 +342,10 @@ with gr.Blocks(
 
         with gr.Column(scale=2):
             with gr.Accordion("Inference settings", open=False):
-                cfg_slider = gr.Slider(1.0, 10.0, value=2.5, step=0.5, label="CFG scale")
-                stg_slider = gr.Slider(0.0, 5.0, value=1.5, step=0.5, label="STG scale")
+                cfg_slider = gr.Slider(
+                    1.0, 10.0, value=2.5, step=0.5, label="CFG scale")
+                stg_slider = gr.Slider(
+                    0.0, 5.0, value=1.5, step=0.5, label="STG scale")
                 dur_slider = gr.Slider(0.8, 2.0, value=1.1, step=0.05,
                                        label="Duration × (only used when target duration = 0)")
                 gen_dur_slider = gr.Slider(0.0, 60.0, value=0.0, step=1.0,
@@ -255,7 +355,7 @@ with gr.Blocks(
                                            label="Reference duration (s) — how many seconds of the "
                                                  "uploaded voice reference the model conditions on")
                 seed_input = gr.Number(value=42, label="Seed", precision=0)
-            audio_out = gr.Audio(label="Generated audio", type="filepath")
+            audio_out = gr.Audio(label="Generated audio", type="filepath", autoplay=True, playback_position=0)
             with gr.Accordion("Prompt writing guide", open=False):
                 gr.Markdown(
                     "**Structure:** `<speaker description>, \"<dialogue>\" <action> \"<more dialogue>\"`\n\n"
@@ -303,10 +403,23 @@ with gr.Blocks(
 if __name__ == "__main__":
     # HF Spaces routes external traffic to container port 7860 by default.
     # Defaulting to 7861 caused the gateway to return 500 for every external request.
+    import tempfile
+    allowed = [
+        str(_HERE),
+        str(_HERE / "upload_temp"),
+        str(_HERE / "assets"),
+        str(_HERE / "cache"),
+        os.path.join(tempfile.gettempdir(), "gradio"),
+    ]
+
     port = int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
     app.queue(max_size=10).launch(
         server_name="0.0.0.0", server_port=port,
         share=os.environ.get("GRADIO_SHARE", "0") == "1",
-        ssr_mode=False,                       # Gradio 5 SSR + ZeroGPU fork has known race conditions
-        show_api=False,                       # don't auto-derive Python schemas (caused bool-iter / dict-cache crashes)
+        theme=gr.themes.Default(),
+        css=_BANNER_CSS,
+        ssr_mode=False,                       # keep off — ZeroGPU fork race conditions
+        # hide API / Gradio footer links (was show_api=False in Gradio 5)
+        footer_links=[],
+        allowed_paths=allowed,
     )
